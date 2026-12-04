@@ -136,11 +136,12 @@ func main() {
 ### Running as a TCP Server
 
 ```
-gossip2 [-l addr] [-lock-grace duration] folder
+gossip2 [-l addr] [-metrics addr] [-lock-grace duration] folder
 ```
 
 - `folder` — directory for log files
 - `-l addr` — listen address (default: `localhost:1337`)
+- `-metrics addr` — HTTP address for `/metrics`, `/healthz`, `/ready` (e.g. `:8080`); empty disables it
 - `-lock-grace` — quarantine window after a lock lease expires (default: `30s`)
 
 **Example:**
@@ -148,6 +149,36 @@ gossip2 [-l addr] [-lock-grace duration] folder
 ./gossip2 /var/lib/gossip2
 ./gossip2 -l :9000 /var/lib/gossip2
 ```
+
+## Metrics
+
+Pass `-metrics addr` (e.g. `-metrics :8080`) to serve Prometheus metrics over
+HTTP; the same endpoint also exposes `/healthz` and `/ready` (plain 200s).
+Empty (the default) disables it. Metrics are emitted by the server only.
+
+### Topic labels are truncated
+
+Metrics labelled by `topic` normalize the topic to bound cardinality: a topic
+containing `:` or `/` is truncated at the first such separator, keeping the
+separator. Per-entity topics like `notification:<user>` or `thread:<folder>`
+collapse to `notification:` and `thread:`; topics without a separator
+(`folder`, `subject`, `jobs`, `folder-views`) pass through unchanged. This
+affects only metric labels — routing and storage use the full topic.
+
+### Metrics
+
+| Metric | Type | Labels | Notes |
+|---|---|---|---|
+| `gossip2_open_conns` | gauge | `addr` | open connections |
+| `gossip2_conn_duration_seconds` | histogram | `addr` | connection lifetime |
+| `gossip2_publish_duration_seconds` | histogram | `topic`, `state` | `state`: `ok` / `fail` (CAS race) / `error` (infra); read duration for `ok`, count for all |
+| `gossip2_signal_count` | counter | `topic` | signals |
+| `gossip2_subscribe_duration_seconds` | histogram | `topic` | subscribe/replay latency |
+| `gossip2_startup_duration_seconds` | histogram | — | `Config.New` (log open + V1→V2 convert) |
+| `gossip2_lock_release_duration_seconds` | histogram | `state` | `released` or `grace` (expired); expired measured to deadline |
+| `gossip2_locks_expired_count` | counter | — | leases expired without release |
+| `gossip2_compact_duration_seconds` | histogram | — | compaction tick (most are no-ops) |
+| `gossip2_lock_acquire_duration_seconds` | histogram | `state` | not yet wired — pending blocking acquire |
 
 ## Running Tests
 
