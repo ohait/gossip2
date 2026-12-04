@@ -1,2 +1,3 @@
 - [x] Check the licensing (MIT license present)
 - [ ] Decide whether MIT is the right license for Gossip 2
+- [ ] Give Acquire a timeout (blocking acquire); wire gossip2_lock_acquire_duration_seconds (state=ok/timeout) — TODO in lib/locks.go

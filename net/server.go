@@ -7,9 +7,39 @@ import (
 	"net"
 	"time"
 
+	"github.com/ohait/forego/utils/prom"
 	"github.com/ohait/gossip2/enc"
 	lib "github.com/ohait/gossip2/lib"
 )
+
+var openConns = prom.Register("gossip2_open_conns", &prom.Gauge{
+	Labels: []string{"addr"},
+})
+
+var connDur = prom.Register("gossip2_conn_duration_seconds", &prom.Histogram{
+	Labels: []string{"addr"},
+})
+
+// how long a publish request took, by outcome: CAS + log write + synchronous
+// fanout to subscriber handlers. A slow consumer handler blocks the publisher,
+// and this is where it shows up. state is "ok", "fail" (CAS race — the
+// contention signal) or "error" (infra failure, e.g. disk). Read the duration
+// for "ok"; the count is meaningful for all three. Replaces the old casCount.
+var publishDur = prom.Register("gossip2_publish_duration_seconds", &prom.Histogram{
+	Labels: []string{"topic", "state"},
+})
+
+// how many signals
+var signalCount = prom.Register("gossip2_signal_count", &prom.Counter{
+	Labels: []string{"topic"},
+})
+
+// how long a subscribe replay took: the only O(n) op on the request path,
+// and it runs on every reconnect — the first thing to check when subscribes
+// get slow
+var subscribeDur = prom.Register("gossip2_subscribe_duration_seconds", &prom.Histogram{
+	Labels: []string{"topic"},
+})
 
 type Server struct {
 	Client    lib.Client
@@ -44,6 +74,9 @@ func (s *Server) Listen(addr string) error {
 			}
 			enc.LOG("accepted connection from %s", conn.RemoteAddr())
 			go func() {
+				openConns.Counter(addr).Inc(1)
+				defer openConns.Counter(addr).Dec(1)
+				defer connDur.ObserveSince(time.Now(), addr)
 				err := s.handle(conn)
 				if err != nil {
 					enc.LOG("client fatal error: %v", err)
@@ -156,10 +189,22 @@ func (conn *conn) handleOne(req, res *msg) (err error) {
 	switch req.cmd {
 
 	case event:
+		signalCount.Observe(1, req.topic)
 		return conn.cli.SignalRaw(req.topic, req.id, req.message)
 
 	case publish:
+		start := time.Now()
 		res.v, err = conn.cli.PublishRaw(req.topic, req.id, req.v, req.message)
+		state := "ok"
+		if err != nil {
+			var casErr lib.CASFailed
+			if errors.As(err, &casErr) {
+				state = "fail" // CAS race: stale version, the contention signal
+			} else {
+				state = "error" // infra failure (disk write, etc.)
+			}
+		}
+		publishDur.ObserveSince(start, req.topic, state)
 		if err != nil {
 			return fmt.Errorf("failed to publish %s/%s: %w", req.topic, req.id, err)
 		}
@@ -170,6 +215,7 @@ func (conn *conn) handleOne(req, res *msg) (err error) {
 			return fmt.Errorf("already subscribed with id: %q", req.rid)
 		}
 		var unsub func()
+		start := time.Now()
 		unsub, err = conn.cli.SubscribeRaw(req.topic,
 			func(topic, id string, v Version, message []byte) error {
 				select {
@@ -180,10 +226,11 @@ func (conn *conn) handleOne(req, res *msg) (err error) {
 					cmd: event, topic: topic,
 					id: id, v: v,
 					message: message,
-				}:
+				}: 
 				}
 				return nil
 			})
+		subscribeDur.ObserveSince(start, req.topic)
 		if err != nil {
 			return fmt.Errorf("failed to subscribe to %s: %w", req.topic, err)
 		}

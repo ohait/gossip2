@@ -6,8 +6,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ohait/forego/utils/prom"
 	"github.com/ohait/gossip2/enc"
 )
+
+// how long Config.New took: log open + V1→V2 conversion, the server's
+// startup cost. One sample per process start — watch for regressions
+// across deploys (e.g. log folder bloat slowing restarts).
+var startupDur = prom.Register("gossip2_startup_duration_seconds", &prom.Histogram{})
 
 type Client interface {
 	Signal(topic string, id string, data []byte) error
@@ -98,6 +104,8 @@ type Config struct {
 }
 
 func (c Config) New() (Client, error) {
+	start := time.Now()
+	defer startupDur.ObserveSince(start) // observed even on failure: a slow failed start is still signal
 	if c.Folder == "" {
 		return nil, fmt.Errorf("config: folder is required")
 	}

@@ -50,9 +50,10 @@ type idx struct {
 }
 
 type lockEntry struct {
-	key      string
-	version  Version // CAS guard, bumped on acquire and every extend
-	deadline time.Time
+	key        string
+	version    Version // CAS guard, bumped on acquire and every extend
+	acquiredAt time.Time
+	deadline   time.Time
 }
 
 type topicIdx struct {

@@ -4,7 +4,30 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/ohait/forego/utils/prom"
 )
+
+// how long a lock was held, by how its lease ended: an explicit "released",
+// or expired and quarantined through the grace window ("grace").
+// Expired leases are measured until their deadline: the grace window is a
+// quarantine, not a hold.
+var lockReleaseDur = prom.Register("gossip2_lock_release_duration_seconds", &prom.Histogram{
+	Labels: []string{"state"}, // state is "released" or "grace"
+})
+
+// how long we waited for a lock to be acquired
+// TODO: not wired yet — there is nothing to measure: TryLock is single-shot
+// and the wire Timeout field is not acted on. Implement together with the
+// blocking-acquire feature.
+var lockAcquireDur = prom.Register("gossip2_lock_acquire_duration_seconds", &prom.Histogram{
+	Labels: []string{"state"}, // state is "ok" or "timeout"
+})
+
+// how many leases expired without an explicit release: crashed clients or
+// misconfigured TTLs. Timing the sweep itself would be pointless (in-memory,
+// microseconds); the count is the signal.
+var locksExpired = prom.Register("gossip2_locks_expired_count", &prom.Counter{})
 
 // Lease-based locks: a short-lived, in-memory lock on a key.
 //
@@ -48,7 +71,8 @@ type LockHandle struct {
 
 func NewLockHandle(key string, version Version, deadline time.Time,
 	extend func(v Version, expire time.Time) (Version, time.Time, error),
-	release func(v Version) error) *LockHandle {
+	release func(v Version) error,
+) *LockHandle {
 	return &LockHandle{key: key, version: version, deadline: deadline, extend: extend, release: release}
 }
 
@@ -131,6 +155,9 @@ func (i *idx) Acquire(key string, expire time.Time) (Version, time.Time, bool) {
 		if now.Before(freeAt) {
 			return 0, freeAt, false
 		}
+		// the previous lease expired and was overwritten before the sweep
+		// got to it: report its hold duration here so it is not lost
+		lockReleaseDur.Observe(e.deadline.Sub(e.acquiredAt).Seconds(), "grace")
 	}
 	if e == nil {
 		e = &lockEntry{key: key}
@@ -138,6 +165,7 @@ func (i *idx) Acquire(key string, expire time.Time) (Version, time.Time, bool) {
 	}
 	e.version = max(Version(now.UnixNano()), i.hiWater[key]+1)
 	i.hiWater[key] = e.version
+	e.acquiredAt = now
 	e.deadline = expire
 	return e.version, e.deadline, true
 }
@@ -180,9 +208,11 @@ func (i *idx) ReleaseLock(key string, version Version) error {
 	if e.version != version {
 		return fmt.Errorf("lock %q is held by someone else", key)
 	}
-	if !i.now().Before(e.deadline) {
+	now := i.now()
+	if !now.Before(e.deadline) {
 		return fmt.Errorf("lock %q has expired", key)
 	}
+	lockReleaseDur.Observe(now.Sub(e.acquiredAt).Seconds(), "released")
 	delete(i.locks, key)
 	return nil
 }
@@ -199,6 +229,7 @@ func (i *idx) SweepLocks() int {
 	n := 0
 	for key, e := range i.locks {
 		if !now.Before(e.deadline.Add(i.lockGrace)) {
+			lockReleaseDur.Observe(e.deadline.Sub(e.acquiredAt).Seconds(), "grace")
 			delete(i.locks, key)
 			// the quarantine is over: a stale handle from before this point
 			// can no longer collide with a future version of the key
@@ -206,6 +237,7 @@ func (i *idx) SweepLocks() int {
 			n++
 		}
 	}
+	locksExpired.Observe(float64(n))
 	return n
 }
 

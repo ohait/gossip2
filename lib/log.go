@@ -9,9 +9,15 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ohait/forego/utils/prom"
 	"github.com/ohait/gossip2/enc"
 	"github.com/ohait/gossip2/sync"
 )
+
+// how long a compaction tick took. Most ticks are no-ops (<2 sealed logs or
+// nothing to rewrite) and land in the fast buckets; the signal is the slow
+// tail — disk pressure or log bloat showing up as compaction time.
+var compactDur = prom.Register("gossip2_compact_duration_seconds", &prom.Histogram{})
 
 type logFile struct {
 	mu    sync.Mutex // used for read/writes
@@ -265,6 +271,8 @@ func (i *idx) openLog(path string) (*logFile, error) {
 
 // run the compaction check
 func (i *idx) compact() error {
+	start := time.Now()
+	defer compactDur.ObserveSince(start)
 	i.mu.Lock()
 	if len(i.sealedLogs) < 2 {
 		i.mu.Unlock()
