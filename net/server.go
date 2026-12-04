@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/ohait/forego/utils/prom"
@@ -40,6 +41,18 @@ var signalCount = prom.Register("gossip2_signal_count", &prom.Counter{
 var subscribeDur = prom.Register("gossip2_subscribe_duration_seconds", &prom.Histogram{
 	Labels: []string{"topic"},
 })
+
+// topicLabel normalizes a topic for use as a metric label. Per-entity topics
+// like "notification:<user>" or "thread:<folder>" collapse to their class —
+// separator included, so "folder" and "folder:" stay distinct — to bound
+// cardinality. Topics without a separator pass through unchanged. Only the
+// metric label is normalized; routing and storage keep the full topic.
+func topicLabel(topic string) string {
+	if i := strings.IndexAny(topic, ":/"); i >= 0 {
+		return topic[:i+1] // keep the separator
+	}
+	return topic
+}
 
 type Server struct {
 	Client    lib.Client
@@ -189,7 +202,7 @@ func (conn *conn) handleOne(req, res *msg) (err error) {
 	switch req.cmd {
 
 	case event:
-		signalCount.Observe(1, req.topic)
+		signalCount.Observe(1, topicLabel(req.topic))
 		return conn.cli.SignalRaw(req.topic, req.id, req.message)
 
 	case publish:
@@ -204,7 +217,7 @@ func (conn *conn) handleOne(req, res *msg) (err error) {
 				state = "error" // infra failure (disk write, etc.)
 			}
 		}
-		publishDur.ObserveSince(start, req.topic, state)
+		publishDur.ObserveSince(start, topicLabel(req.topic), state)
 		if err != nil {
 			return fmt.Errorf("failed to publish %s/%s: %w", req.topic, req.id, err)
 		}
@@ -230,7 +243,7 @@ func (conn *conn) handleOne(req, res *msg) (err error) {
 				}
 				return nil
 			})
-		subscribeDur.ObserveSince(start, req.topic)
+		subscribeDur.ObserveSince(start, topicLabel(req.topic))
 		if err != nil {
 			return fmt.Errorf("failed to subscribe to %s: %w", req.topic, err)
 		}
