@@ -26,7 +26,7 @@ func TestLockStateMachine(t *testing.T) {
 	ttl := 10 * time.Second
 	grace := DefaultGrace // the quarantine does not scale with the ttl
 
-	v, deadline, ok := i.TryLock("k", ttl)
+	v, deadline, ok := i.TryLock("k", now.Add(ttl))
 	if !ok || v == 0 {
 		t.Fatalf("first acquire failed: v=%d ok=%v", v, ok)
 	}
@@ -36,7 +36,7 @@ func TestLockStateMachine(t *testing.T) {
 
 	// still held 9s in: a contender gets the wake instant back
 	now = t0.Add(9 * time.Second)
-	_, wake, ok := i.TryLock("k", ttl)
+	_, wake, ok := i.TryLock("k", now.Add(ttl))
 	if ok {
 		t.Fatal("key should still be held")
 	}
@@ -46,7 +46,7 @@ func TestLockStateMachine(t *testing.T) {
 
 	// the holder extends: deadline moves, version moves, old version is dead
 	now = t0.Add(9 * time.Second)
-	v2, deadline2, err := i.ExtendLock("k", v, ttl)
+	v2, deadline2, err := i.ExtendLock("k", v, now.Add(ttl))
 	if err != nil {
 		t.Fatalf("extend failed: %v", err)
 	}
@@ -56,7 +56,7 @@ func TestLockStateMachine(t *testing.T) {
 	if !deadline2.Equal(now.Add(ttl)) {
 		t.Fatalf("deadline after extend = %v, want %v", deadline2, now.Add(ttl))
 	}
-	if _, _, err := i.ExtendLock("k", v, ttl); err == nil {
+	if _, _, err := i.ExtendLock("k", v, now.Add(ttl)); err == nil {
 		t.Fatal("the old version must not be able to extend")
 	}
 	if err := i.ReleaseLock("k", v); err == nil {
@@ -64,26 +64,26 @@ func TestLockStateMachine(t *testing.T) {
 	}
 
 	// extend keeps the lease alive: a contender still cannot get in
-	_, _, ok = i.TryLock("k", ttl)
+	_, _, ok = i.TryLock("k", now.Add(ttl))
 	if ok {
 		t.Fatal("key should still be held after the extend")
 	}
 
 	// expiry is terminal: no extend, no release, no acquire
 	now = deadline2.Add(time.Second)
-	if _, _, err := i.ExtendLock("k", v2, ttl); err == nil {
+	if _, _, err := i.ExtendLock("k", v2, now.Add(ttl)); err == nil {
 		t.Fatal("extending an expired lease must fail")
 	}
 	if err := i.ReleaseLock("k", v2); err == nil {
 		t.Fatal("releasing an expired lease must fail")
 	}
-	if _, _, ok := i.TryLock("k", ttl); ok {
+	if _, _, ok := i.TryLock("k", now.Add(ttl)); ok {
 		t.Fatal("the cooldown must block a new acquire")
 	}
 
 	// once the cooldown is over, the key is free
 	now = deadline2.Add(grace)
-	if _, _, ok := i.TryLock("k", ttl); !ok {
+	if _, _, ok := i.TryLock("k", now.Add(ttl)); !ok {
 		t.Fatal("key should be free after the cooldown")
 	}
 }
@@ -94,7 +94,7 @@ func TestSweepLocks(t *testing.T) {
 	i := newTestIdx()
 	i.now = func() time.Time { return now }
 
-	if _, _, ok := i.TryLock("k", time.Second); !ok {
+	if _, _, ok := i.TryLock("k", now.Add(time.Second)); !ok {
 		t.Fatal("acquire failed")
 	}
 
@@ -121,13 +121,13 @@ func TestGraceIsIndependentOfTTL(t *testing.T) {
 
 	for _, ttl := range []time.Duration{time.Second, time.Minute, time.Hour} {
 		i.locks = map[string]*lockEntry{}
-		_, deadline, ok := i.TryLock("k", ttl)
+		_, deadline, ok := i.TryLock("k", now.Add(ttl))
 		if !ok {
 			t.Fatalf("acquire of a %v lease failed", ttl)
 		}
 
 		now = deadline // just expired
-		_, wake, ok := i.TryLock("k", ttl)
+		_, wake, ok := i.TryLock("k", now.Add(ttl))
 		if ok {
 			t.Fatalf("a %v lease must still be in quarantine at expiry", ttl)
 		}
@@ -136,7 +136,7 @@ func TestGraceIsIndependentOfTTL(t *testing.T) {
 		}
 
 		now = deadline.Add(DefaultGrace)
-		if _, _, ok := i.TryLock("k", ttl); !ok {
+		if _, _, ok := i.TryLock("k", now.Add(ttl)); !ok {
 			t.Fatalf("key should be free after the %v quarantine", DefaultGrace)
 		}
 		now = t0
@@ -173,7 +173,7 @@ func TestLockBlocking(t *testing.T) {
 	i.lockGrace = 50 * time.Millisecond // short quarantine so the test stays fast
 	ttl := 100 * time.Millisecond
 
-	h1, err := i.Lock("k", ttl, 5*time.Second)
+	h1, err := i.Lock("k", time.Now().Add(ttl), 5*time.Second)
 	if err != nil {
 		t.Fatalf("first lock: %v", err)
 	}
@@ -182,7 +182,8 @@ func TestLockBlocking(t *testing.T) {
 	}
 
 	start := time.Now()
-	h2, err := i.Lock("k", ttl, 5*time.Second)
+	// the absolute expire must cover the wait: the key frees at ~ttl+grace
+	h2, err := i.Lock("k", time.Now().Add(ttl+500*time.Millisecond), 5*time.Second)
 	if err != nil {
 		t.Fatalf("second lock: %v", err)
 	}
@@ -195,7 +196,7 @@ func TestLockBlocking(t *testing.T) {
 	}
 
 	// the second holder must be able to extend the fresh lease
-	if err := h2.Extends(); err != nil {
+	if err := h2.Extends(time.Now().Add(ttl)); err != nil {
 		t.Fatalf("extend failed: %v", err)
 	}
 }
@@ -204,10 +205,10 @@ func TestLockTimeout(t *testing.T) {
 	i := newTestIdx()
 	ttl := 200 * time.Millisecond
 
-	if _, err := i.Lock("k", ttl, 5*time.Second); err != nil {
+	if _, err := i.Lock("k", time.Now().Add(ttl), 5*time.Second); err != nil {
 		t.Fatalf("first lock: %v", err)
 	}
-	_, err := i.Lock("k", ttl, 50*time.Millisecond)
+	_, err := i.Lock("k", time.Now().Add(ttl), 50*time.Millisecond)
 	if !errors.Is(err, ErrLockTimeout) {
 		t.Fatalf("expected ErrLockTimeout, got %v", err)
 	}
@@ -217,14 +218,14 @@ func TestReleaseFreesImmediately(t *testing.T) {
 	i := newTestIdx()
 	ttl := 10 * time.Second
 
-	h, err := i.Lock("k", ttl, time.Second)
+	h, err := i.Lock("k", time.Now().Add(ttl), time.Second)
 	if err != nil {
 		t.Fatalf("lock: %v", err)
 	}
 	if err := h.Release(); err != nil {
 		t.Fatalf("release: %v", err)
 	}
-	h2, err := i.Lock("k", ttl, time.Second)
+	h2, err := i.Lock("k", time.Now().Add(ttl), time.Second)
 	if err != nil {
 		t.Fatalf("re-acquire after release should be immediate: %v", err)
 	}
@@ -242,11 +243,12 @@ func TestSelfContention(t *testing.T) {
 	i.lockGrace = 50 * time.Millisecond
 	ttl := 100 * time.Millisecond
 
-	if _, err := i.Lock("k", ttl, 5*time.Second); err != nil {
+	if _, err := i.Lock("k", time.Now().Add(ttl), 5*time.Second); err != nil {
 		t.Fatalf("lock: %v", err)
 	}
 	start := time.Now()
-	if _, err := i.Lock("k", ttl, 5*time.Second); err != nil {
+	// the absolute expire must cover the wait: the key frees at ~ttl+grace
+	if _, err := i.Lock("k", time.Now().Add(ttl+500*time.Millisecond), 5*time.Second); err != nil {
 		t.Fatalf("second lock: %v", err)
 	}
 	if time.Since(start) < ttl {
@@ -258,18 +260,18 @@ func TestLockValidation(t *testing.T) {
 	i := newTestIdx()
 	for _, tc := range []struct {
 		key     string
-		ttl     time.Duration
+		expire  time.Time
 		timeout time.Duration
 	}{
-		{"", time.Second, time.Second},
-		{"k", 0, time.Second},
-		{"k", -1, time.Second},
-		{"k", time.Hour * 2, time.Second},
-		{"k", time.Second, 0},
-		{string(make([]byte, 300)), time.Second, time.Second},
+		{"", time.Now().Add(time.Second), time.Second},
+		{"k", time.Time{}, time.Second},
+		{"k", time.Now().Add(-time.Second), time.Second},
+		{"k", time.Now().Add(time.Hour * 2), time.Second},
+		{"k", time.Now().Add(time.Second), 0},
+		{string(make([]byte, 300)), time.Now().Add(time.Second), time.Second},
 	} {
-		if _, err := i.Lock(tc.key, tc.ttl, tc.timeout); err == nil {
-			t.Fatalf("Lock(%q, %v, %v) should have failed", tc.key, tc.ttl, tc.timeout)
+		if _, err := i.Lock(tc.key, tc.expire, tc.timeout); err == nil {
+			t.Fatalf("Lock(%q, %v, %v) should have failed", tc.key, tc.expire, tc.timeout)
 		}
 	}
 }
@@ -284,14 +286,14 @@ func TestLeasesAreNotPersisted(t *testing.T) {
 		t.Fatalf("new: %v", err)
 	}
 	ttl := 10 * time.Second
-	h, err := i1.Lock("k", ttl, time.Second)
+	h, err := i1.Lock("k", time.Now().Add(ttl), time.Second)
 	if err != nil {
 		t.Fatalf("lock: %v", err)
 	}
 	if err := i1.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
-	if err := h.Extends(); err == nil {
+	if err := h.Extends(time.Now().Add(ttl)); err == nil {
 		t.Fatal("a handle from a closed client must not extend")
 	}
 
@@ -300,7 +302,7 @@ func TestLeasesAreNotPersisted(t *testing.T) {
 		t.Fatalf("new: %v", err)
 	}
 	defer i2.Close()
-	if _, _, ok := i2.(*idx).TryLock("k", ttl); !ok {
+	if _, _, ok := i2.(*idx).TryLock("k", time.Now().Add(ttl)); !ok {
 		t.Fatal("a fresh server must not inherit leases from disk")
 	}
 }

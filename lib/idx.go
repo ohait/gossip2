@@ -33,7 +33,7 @@ type idx struct {
 	lockMu sync.Mutex
 	locks  map[string]*lockEntry
 
-	// quarantine window after a lease expires, independent of the ttl
+	// quarantine window after a lease expires, independent of the lease length
 	lockGrace time.Duration
 
 	// handles this client still holds, newest per key, released on Close

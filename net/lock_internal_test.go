@@ -58,7 +58,7 @@ func TestLockPayloadGuard(t *testing.T) {
 	}
 	defer conn.Close()
 
-	req := msg{cmd: lock, rid: 1, id: "k", message: []byte(`{"ttl":` + strings.Repeat("1", 2000) + `}`)}
+	req := msg{cmd: lock, rid: 1, id: "k", message: []byte(`{"expire":` + strings.Repeat("1", 2000) + `}`)}
 	if err := req.write(buf); err != nil {
 		t.Fatalf("send: %v", err)
 	}
@@ -87,7 +87,7 @@ func TestLockUnknownKeyTolerated(t *testing.T) {
 		cmd:     lock,
 		rid:     2,
 		id:      "k",
-		message: []byte(`{"ttl":1000000000,"timeout":1000000000,"future":"whatever"}`),
+		message: []byte(`{"expire":` + itoa(time.Now().Add(time.Second).UnixNano()) + `,"timeout":1000000000,"future":"whatever"}`),
 	}
 	if err := req.write(buf); err != nil {
 		t.Fatalf("send: %v", err)
@@ -116,7 +116,7 @@ func TestLockSurvivesConnectionLoss(t *testing.T) {
 	ta := a.(*tcpClient)
 
 	ttl := 5 * time.Second
-	if _, err := a.Lock("k", ttl, time.Second); err != nil {
+	if _, err := a.Lock("k", time.Now().Add(ttl), time.Second); err != nil {
 		t.Fatalf("a: %v", err)
 	}
 
@@ -131,7 +131,7 @@ func TestLockSurvivesConnectionLoss(t *testing.T) {
 	}
 	defer b.Close()
 
-	if _, err := b.Lock("k", ttl, 100*time.Millisecond); !errors.Is(err, lib.ErrLockTimeout) {
+	if _, err := b.Lock("k", time.Now().Add(ttl), 100*time.Millisecond); !errors.Is(err, lib.ErrLockTimeout) {
 		t.Fatalf("the lease should outlive the connection, got %v", err)
 	}
 }
@@ -148,9 +148,10 @@ func TestLockContentionHint(t *testing.T) {
 	}
 	defer conn.Close()
 
-	ttl := int64(2 * time.Second)
+	lease := 2 * time.Second
+	expire := time.Now().Add(lease).UnixNano()
 	grace := 250 * time.Millisecond
-	req := msg{cmd: lock, rid: 3, id: "k", message: []byte(`{"ttl":` + itoa(ttl) + `,"timeout":` + itoa(ttl) + `}`)}
+	req := msg{cmd: lock, rid: 3, id: "k", message: []byte(`{"expire":` + itoa(expire) + `,"timeout":` + itoa(int64(lease)) + `}`)}
 	if err := req.write(buf); err != nil {
 		t.Fatalf("send: %v", err)
 	}
@@ -161,9 +162,8 @@ func TestLockContentionHint(t *testing.T) {
 	if res.cmd != ack {
 		t.Fatalf("first acquire should succeed: %v", res.String())
 	}
-	acquired := time.Now()
 
-	req = msg{cmd: lock, rid: 4, id: "k", message: []byte(`{"ttl":` + itoa(ttl) + `,"timeout":` + itoa(ttl) + `}`)}
+	req = msg{cmd: lock, rid: 4, id: "k", message: []byte(`{"expire":` + itoa(expire) + `,"timeout":` + itoa(int64(lease)) + `}`)}
 	if err := req.write(buf); err != nil {
 		t.Fatalf("send: %v", err)
 	}
@@ -173,12 +173,10 @@ func TestLockContentionHint(t *testing.T) {
 	if res.cmd != nack {
 		t.Fatalf("second acquire should be refused: %v", res.String())
 	}
+	// the nack hint is exactly deadline+grace: the server took our absolute expire
 	wake := time.Unix(0, int64(res.v))
-	if wake.Before(acquired.Add(time.Duration(ttl))) {
-		t.Fatalf("wake-at %v is before the lease deadline %v", wake, acquired.Add(time.Duration(ttl)))
-	}
-	if wake.After(acquired.Add(time.Duration(ttl)).Add(grace)) {
-		t.Fatalf("wake-at %v is beyond deadline+grace %v", wake, acquired.Add(time.Duration(ttl)).Add(grace))
+	if want := time.Unix(0, expire).Add(grace); !wake.Equal(want) {
+		t.Fatalf("wake-at %v, want deadline+grace %v", wake, want)
 	}
 }
 

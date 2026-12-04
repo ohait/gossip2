@@ -25,7 +25,7 @@ const (
 // client talking to an older server degrades gracefully. The command byte is
 // the schema selector: a breaking change gets a new command byte.
 type lockReq struct {
-	TTL     int64 `json:"ttl"`     // nanoseconds
+	Expire  int64 `json:"expire"`  // absolute deadline, Unix nanoseconds
 	Timeout int64 `json:"timeout"` // nanoseconds, only used by L
 }
 

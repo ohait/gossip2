@@ -13,7 +13,7 @@ type Client interface {
 	Signal(topic string, id string, data []byte) error
 	Publish(topic string, id string, old Version, data []byte) (Version, error)
 	Subscribe(topic string, h Handler) (func(), error)
-	Lock(key string, ttl, timeout time.Duration) (*LockHandle, error)
+	Lock(key string, expire time.Time, timeout time.Duration) (*LockHandle, error)
 	Close() error
 }
 
@@ -86,7 +86,7 @@ type Config struct {
 	Folder string
 
 	// LockGrace is the quarantine window applied after a lease expires. It is a
-	// fixed recovery window rather than a fraction of the ttl: the window covers
+	// fixed recovery window rather than a fraction of the lease length: the window covers
 	// the previous holder's in-flight work, which has nothing to do with how long
 	// the lease was meant to last. A 1s lease gets the same window as a 1h one.
 	// Must be positive: a zero grace means no quarantine at all, which is exactly

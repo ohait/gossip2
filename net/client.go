@@ -126,32 +126,35 @@ func (c *tcpClient) request(cmd byte, id string, v Version, payload []byte) (msg
 
 // Lock implements [gossip.Client]. It blocks until the key is free, timeout
 // elapses, or the client is closed.
-func (c *tcpClient) Lock(key string, ttl, timeout time.Duration) (*lib.LockHandle, error) {
+func (c *tcpClient) Lock(key string, expire time.Time, timeout time.Duration) (*lib.LockHandle, error) {
 	if err := lib.ValidateLockKey(key); err != nil {
 		return nil, err
 	}
-	if err := lib.ValidateTTL(ttl); err != nil {
+	if err := lib.ValidateExpire(expire, time.Now()); err != nil {
 		return nil, err
 	}
 	if err := lib.ValidateTimeout(timeout); err != nil {
 		return nil, err
 	}
-	payload, err := json.Marshal(lockReq{TTL: int64(ttl), Timeout: int64(timeout)})
+	payload, err := json.Marshal(lockReq{Expire: expire.UnixNano(), Timeout: int64(timeout)})
 	if err != nil {
 		return nil, fmt.Errorf("failed to encode lock request: %w", err)
 	}
 
 	end := time.Now().Add(timeout)
 	for {
+		if !time.Now().Before(expire) {
+			return nil, fmt.Errorf("lock expire %s has passed before the key was free", expire.Format(time.RFC3339))
+		}
 		m, err := c.request(lock, key, 0, payload)
 		if err != nil {
 			return nil, err
 		}
 		switch m.cmd {
 		case ack:
-			h := lib.NewLockHandle(key, m.v, time.Now().Add(ttl), ttl,
-				func(v Version, ttl time.Duration) (Version, time.Time, error) {
-					return c.extendLock(key, v, ttl)
+			h := lib.NewLockHandle(key, m.v, expire,
+				func(v Version, exp time.Time) (Version, time.Time, error) {
+					return c.extendLock(key, v, exp)
 				},
 				func(v Version) error {
 					return c.releaseLock(key, v)
@@ -186,8 +189,8 @@ func (c *tcpClient) Lock(key string, ttl, timeout time.Duration) (*lib.LockHandl
 	}
 }
 
-func (c *tcpClient) extendLock(key string, v Version, ttl time.Duration) (Version, time.Time, error) {
-	payload, err := json.Marshal(lockReq{TTL: int64(ttl)})
+func (c *tcpClient) extendLock(key string, v Version, expire time.Time) (Version, time.Time, error) {
+	payload, err := json.Marshal(lockReq{Expire: expire.UnixNano()})
 	if err != nil {
 		return 0, time.Time{}, fmt.Errorf("failed to encode lock request: %w", err)
 	}
@@ -198,9 +201,9 @@ func (c *tcpClient) extendLock(key string, v Version, ttl time.Duration) (Versio
 	if m.cmd != ack {
 		return 0, time.Time{}, fmt.Errorf("extend lock %q: %s", key, m.message)
 	}
-	// the server's deadline is max(old, now+ttl); the client only needs this
+	// the server's deadline is max(old, expire); the client only needs this
 	// locally for backoff and logging, so the approximation is fine.
-	return m.v, time.Now().Add(ttl), nil
+	return m.v, expire, nil
 }
 
 func (c *tcpClient) releaseLock(key string, v Version) error {

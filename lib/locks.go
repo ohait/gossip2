@@ -16,7 +16,7 @@ import (
 // Expiry is terminal: an expired lease can neither be extended nor released.
 // The cooldown (grace) is a quarantine so the previous holder's in-flight work
 // cannot overlap with a new holder. It is a fixed recovery window, independent
-// of the ttl: a short lease does not mean the old holder finished quickly.
+// of the lease length: a short lease does not mean the old holder finished quickly.
 // An explicit Release skips the cooldown: the key is free immediately.
 //
 // Ownership is proven by the CAS version of the lease, which the handle keeps
@@ -35,7 +35,7 @@ const (
 	MaxLockKeyLen = 256 // the wire format caps ids at 256 bytes
 	MaxLockMsg    = 1 << 10
 	MinLockSleep  = 20 * time.Millisecond
-	DefaultGrace  = 30 * time.Second // quarantine after expiry, independent of ttl
+	DefaultGrace  = 30 * time.Second // quarantine after expiry, independent of lease length
 )
 
 // LockHandle is a lease the caller owns. One struct serves both the local and
@@ -44,16 +44,15 @@ type LockHandle struct {
 	key      string
 	version  Version // CAS proof of ownership, deliberately not exposed
 	deadline time.Time
-	ttl      time.Duration
 
-	extend  func(v Version, ttl time.Duration) (Version, time.Time, error)
+	extend  func(v Version, expire time.Time) (Version, time.Time, error)
 	release func(v Version) error
 }
 
-func NewLockHandle(key string, version Version, deadline time.Time, ttl time.Duration,
-	extend func(v Version, ttl time.Duration) (Version, time.Time, error),
+func NewLockHandle(key string, version Version, deadline time.Time,
+	extend func(v Version, expire time.Time) (Version, time.Time, error),
 	release func(v Version) error) *LockHandle {
-	return &LockHandle{key: key, version: version, deadline: deadline, ttl: ttl, extend: extend, release: release}
+	return &LockHandle{key: key, version: version, deadline: deadline, extend: extend, release: release}
 }
 
 func (h *LockHandle) Key() string { return h.key }
@@ -64,11 +63,13 @@ func (h *LockHandle) Expired() bool { return !time.Now().Before(h.deadline) }
 
 func (h *LockHandle) Deadline() time.Time { return h.deadline }
 
-func (h *LockHandle) Extends() error {
+// Extends renews the lease until expire. Note the server takes
+// max(current deadline, expire): a smaller expire never shortens the lease.
+func (h *LockHandle) Extends(expire time.Time) error {
 	if h.extend == nil {
 		return fmt.Errorf("lock handle is not bound to a lease")
 	}
-	v, deadline, err := h.extend(h.version, h.ttl)
+	v, deadline, err := h.extend(h.version, expire)
 	if err != nil {
 		return err
 	}
@@ -94,12 +95,15 @@ func ValidateLockKey(key string) error {
 	return nil
 }
 
-func ValidateTTL(ttl time.Duration) error {
-	if ttl <= 0 {
-		return fmt.Errorf("lock ttl must be positive")
+// ValidateExpire checks that expire is a sane absolute deadline: after now,
+// and within MaxLockTTL of it.
+func ValidateExpire(expire, now time.Time) error {
+	d := expire.Sub(now)
+	if d <= 0 {
+		return fmt.Errorf("lock expire must be in the future")
 	}
-	if ttl > MaxLockTTL {
-		return fmt.Errorf("lock ttl too long: %v (max %v)", ttl, MaxLockTTL)
+	if d > MaxLockTTL {
+		return fmt.Errorf("lock expire too far ahead: %v (max %v)", d, MaxLockTTL)
 	}
 	return nil
 }
@@ -116,11 +120,14 @@ func ValidateTimeout(timeout time.Duration) error {
 
 // TryLock is the primitive behind the wait loop. On success it returns the lease
 // version and the deadline; on failure it returns the instant the key becomes free.
-func (i *idx) TryLock(key string, ttl time.Duration) (Version, time.Time, bool) {
+func (i *idx) TryLock(key string, expire time.Time) (Version, time.Time, bool) {
 	i.lockMu.Lock()
 	defer i.lockMu.Unlock()
 
 	now := i.now()
+	if err := ValidateExpire(expire, now); err != nil {
+		return 0, now, false
+	}
 	e := i.locks[key]
 	if e != nil {
 		freeAt := e.deadline.Add(i.lockGrace)
@@ -133,14 +140,18 @@ func (i *idx) TryLock(key string, ttl time.Duration) (Version, time.Time, bool) 
 		i.locks[key] = e
 	}
 	e.version = max(Version(now.UnixNano()), e.version+1)
-	e.deadline = now.Add(ttl)
+	e.deadline = expire
 	return e.version, e.deadline, true
 }
 
-func (i *idx) ExtendLock(key string, version Version, ttl time.Duration) (Version, time.Time, error) {
+func (i *idx) ExtendLock(key string, version Version, expire time.Time) (Version, time.Time, error) {
 	i.lockMu.Lock()
 	defer i.lockMu.Unlock()
 
+	now := i.now()
+	if err := ValidateExpire(expire, now); err != nil {
+		return 0, time.Time{}, err
+	}
 	e := i.locks[key]
 	if e == nil {
 		return 0, time.Time{}, fmt.Errorf("lock %q does not exist", key)
@@ -148,16 +159,14 @@ func (i *idx) ExtendLock(key string, version Version, ttl time.Duration) (Versio
 	if e.version != version {
 		return 0, time.Time{}, fmt.Errorf("lock %q is held by someone else", key)
 	}
-	now := i.now()
 	if !now.Before(e.deadline) {
 		return 0, e.deadline, fmt.Errorf("lock %q expired at %s", key, e.deadline.Format(time.RFC3339))
 	}
 	e.version = max(Version(now.UnixNano()), e.version+1)
-	next := now.Add(ttl)
-	if e.deadline.After(next) {
-		next = e.deadline
+	if e.deadline.After(expire) {
+		expire = e.deadline
 	}
-	e.deadline = next
+	e.deadline = expire
 	return e.version, e.deadline, nil
 }
 
@@ -198,13 +207,13 @@ func (i *idx) SweepLocks() int {
 	return n
 }
 
-// Lock acquires a lease on key. It blocks until the key is free, timeout
-// elapses, or the client is closed.
-func (i *idx) Lock(key string, ttl, timeout time.Duration) (*LockHandle, error) {
+// Lock acquires a lease on key until expire. It blocks until the key is free,
+// timeout elapses, or the client is closed.
+func (i *idx) Lock(key string, expire time.Time, timeout time.Duration) (*LockHandle, error) {
 	if err := ValidateLockKey(key); err != nil {
 		return nil, err
 	}
-	if err := ValidateTTL(ttl); err != nil {
+	if err := ValidateExpire(expire, i.now()); err != nil {
 		return nil, err
 	}
 	if err := ValidateTimeout(timeout); err != nil {
@@ -213,12 +222,15 @@ func (i *idx) Lock(key string, ttl, timeout time.Duration) (*LockHandle, error) 
 
 	end := i.now().Add(timeout)
 	for {
-		v, wake, ok := i.TryLock(key, ttl)
+		if !i.now().Before(expire) {
+			return nil, fmt.Errorf("lock expire %s has passed before the key was free", expire.Format(time.RFC3339))
+		}
+		v, wake, ok := i.TryLock(key, expire)
 		if ok {
 			// wake is the deadline when the acquire succeeded
-			h := NewLockHandle(key, v, wake, ttl,
-				func(ver Version, t time.Duration) (Version, time.Time, error) {
-					return i.ExtendLock(key, ver, t)
+			h := NewLockHandle(key, v, wake,
+				func(ver Version, exp time.Time) (Version, time.Time, error) {
+					return i.ExtendLock(key, ver, exp)
 				},
 				func(ver Version) error {
 					return i.ReleaseLock(key, ver)

@@ -11,7 +11,7 @@ type Client interface {
     Signal(topic string, id string, data []byte) error
     Publish(topic string, id string, old Version, data []byte) (Version, error)
     Subscribe(topic string, h Handler) (func(), error)
-    Lock(key string, ttl, timeout time.Duration) (LockHandle, error)
+    Lock(key string, expire time.Time, timeout time.Duration) (LockHandle, error)
     Close() error
 }
 
@@ -38,17 +38,17 @@ Closes the client and releases its network connection or open log files. Call it
 
 ### Locks
 
-`Lock(key, ttl, timeout)` is a short-lived, in-memory lease on a key. It blocks until the key is free, `timeout` elapses (then `ErrLockTimeout`), or the client is closed. Locks are not persisted: a server restart wipes them.
+`Lock(key, expire, timeout)` is a short-lived, in-memory lease on a key. `expire` is an absolute deadline: the lease ends at that instant. It blocks until the key is free, `timeout` elapses (then `ErrLockTimeout`), `expire` passes, or the client is closed. Locks are not persisted: a server restart wipes them.
 
 ```go
-handle, err := cli.Lock("shipment-42", 30*time.Second, 5*time.Minute)
+handle, err := cli.Lock("shipment-42", time.Now().Add(30*time.Second), 5*time.Minute)
 if err != nil {
     return err // ErrLockTimeout, or a plain error
 }
 defer handle.Release()
 
 // do work, keep the lease alive if it is long running
-if err := handle.Extends(); err != nil {
+if err := handle.Extends(time.Now().Add(30 * time.Second)); err != nil {
     return err // the lease is gone
 }
 ```
@@ -57,11 +57,15 @@ if err := handle.Extends(); err != nil {
 handle.Key()      string
 handle.Expired()  bool      // local, approximate: the server is authoritative
 handle.Deadline() time.Time // local view of when the lease expires
-handle.Extends()  error     // renew the lease; fails once the lease is dead
+handle.Extends(expire time.Time) error // renew until expire; fails once the lease is dead
 handle.Release()  error     // free the key immediately
 ```
 
-A lease is held for `ttl` and then enters a fixed cooldown (independent of `ttl`) during which nobody can take the key. The window is 30 seconds unless the client is built with a different `LockGrace`, and it must be set explicitly — a config with no grace is refused rather than defaulted. Expiry is terminal: an expired lease can neither be extended nor released. An explicit `Release()` skips the cooldown. Ownership is proven by a CAS version the handle carries internally, so a handle survives a reconnect: the lease lives in the server, not in the connection.
+A lease is held until `expire` and then enters a fixed cooldown (independent of the lease length) during which nobody can take the key. The window is 30 seconds unless the client is built with a different `LockGrace`, and it must be set explicitly — a config with no grace is refused rather than defaulted. Expiry is terminal: an expired lease can neither be extended nor released. An explicit `Release()` skips the cooldown. Ownership is proven by a CAS version the handle carries internally, so a handle survives a reconnect: the lease lives in the server, not in the connection.
+
+`Extends` never shortens a lease: the server takes `max(current deadline, expire)`. Because `expire` is absolute and interpreted on the server's clock, a client whose clock runs fast can stretch a lease (bounded by `MaxLockTTL`) and a slow one gets a shorter lease.
+
+Treat `expire` as failure protection, not as an estimate of the work: set it conservatively, and let long-running work call `Extends` to stay alive. The cost of a generous `expire` lands after a crash — the key stays quarantined until `expire + grace` — and a blocking `Lock` whose `expire` passes while waiting fails fast rather than spinning.
 
 A client blocks like any other contender on a key it already holds; reentrancy is not part of the API.
 

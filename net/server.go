@@ -202,17 +202,17 @@ func (conn *conn) handleOne(req, res *msg) (err error) {
 		if err != nil {
 			return err
 		}
-		ttl, timeout := time.Duration(lr.TTL), time.Duration(lr.Timeout)
+		expire, timeout := time.Unix(0, lr.Expire), time.Duration(lr.Timeout)
 		if err := lib.ValidateLockKey(req.id); err != nil {
 			return err
 		}
-		if err := lib.ValidateTTL(ttl); err != nil {
+		if err := lib.ValidateExpire(expire, time.Now()); err != nil {
 			return err
 		}
 		if err := lib.ValidateTimeout(timeout); err != nil {
 			return err
 		}
-		v, wake, ok := conn.cli.TryLock(req.id, ttl)
+		v, wake, ok := conn.cli.TryLock(req.id, expire)
 		if !ok {
 			// not an error the client should give up on: v carries the instant
 			// the key becomes free, and the client retries at that moment.
@@ -227,14 +227,14 @@ func (conn *conn) handleOne(req, res *msg) (err error) {
 		if err != nil {
 			return err
 		}
-		ttl := time.Duration(lr.TTL)
+		expire := time.Unix(0, lr.Expire)
 		if err := lib.ValidateLockKey(req.id); err != nil {
 			return err
 		}
-		if err := lib.ValidateTTL(ttl); err != nil {
+		if err := lib.ValidateExpire(expire, time.Now()); err != nil {
 			return err
 		}
-		v, _, err := conn.cli.ExtendLock(req.id, req.v, ttl)
+		v, _, err := conn.cli.ExtendLock(req.id, req.v, expire)
 		if err != nil {
 			return err
 		}
@@ -257,7 +257,7 @@ type rawClient interface {
 	PublishRaw(topic string, id string, v Version, data []byte) (Version, error)
 	SignalRaw(topic string, id string, data []byte) error
 	SubscribeRaw(topic string, h lib.Handler) (func(), error)
-	TryLock(key string, ttl time.Duration) (Version, time.Time, bool)
-	ExtendLock(key string, v Version, ttl time.Duration) (Version, time.Time, error)
+	TryLock(key string, expire time.Time) (Version, time.Time, bool)
+	ExtendLock(key string, v Version, expire time.Time) (Version, time.Time, error)
 	ReleaseLock(key string, v Version) error
 }

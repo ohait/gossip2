@@ -40,7 +40,7 @@ func TestLockNet(t *testing.T) {
 
 	ttl := 2 * time.Second
 
-	h, err := a.Lock("resource", ttl, 5*time.Second)
+	h, err := a.Lock("resource", time.Now().Add(ttl), 5*time.Second)
 	if err != nil {
 		t.Fatalf("a: %v", err)
 	}
@@ -50,7 +50,7 @@ func TestLockNet(t *testing.T) {
 
 	// b is blocked: the lease is active, so the wait times out
 	start := time.Now()
-	if _, err := b.Lock("resource", ttl, 100*time.Millisecond); !errors.Is(err, lib.ErrLockTimeout) {
+	if _, err := b.Lock("resource", time.Now().Add(ttl), 100*time.Millisecond); !errors.Is(err, lib.ErrLockTimeout) {
 		t.Fatalf("b should have timed out, got %v", err)
 	}
 	if time.Since(start) < 100*time.Millisecond {
@@ -58,7 +58,7 @@ func TestLockNet(t *testing.T) {
 	}
 
 	// a keeps the lease alive
-	if err := h.Extends(); err != nil {
+	if err := h.Extends(time.Now().Add(ttl)); err != nil {
 		t.Fatalf("extend: %v", err)
 	}
 	if h.Expired() {
@@ -69,7 +69,7 @@ func TestLockNet(t *testing.T) {
 	if err := h.Release(); err != nil {
 		t.Fatalf("release: %v", err)
 	}
-	h2, err := b.Lock("resource", ttl, time.Second)
+	h2, err := b.Lock("resource", time.Now().Add(ttl), time.Second)
 	if err != nil {
 		t.Fatalf("b should get the key immediately after the release: %v", err)
 	}
@@ -101,7 +101,7 @@ func TestLockNetExpiry(t *testing.T) {
 	defer b.Close()
 
 	ttl := 300 * time.Millisecond
-	h, err := a.Lock("k", ttl, time.Second)
+	h, err := a.Lock("k", time.Now().Add(ttl), time.Second)
 	if err != nil {
 		t.Fatalf("a: %v", err)
 	}
@@ -110,7 +110,7 @@ func TestLockNetExpiry(t *testing.T) {
 	if !h.Expired() {
 		t.Fatal("handle should report itself expired")
 	}
-	if err := h.Extends(); err == nil {
+	if err := h.Extends(time.Now().Add(ttl)); err == nil {
 		t.Fatal("an expired lease must not be extendable")
 	}
 	if err := h.Release(); err == nil {
@@ -119,10 +119,10 @@ func TestLockNetExpiry(t *testing.T) {
 
 	// cooldown blocks b until deadline+grace (150ms on this test server):
 	// at ttl+100ms the key is expired but still in quarantine
-	if _, err := b.Lock("k", ttl, 20*time.Millisecond); !errors.Is(err, lib.ErrLockTimeout) {
+	if _, err := b.Lock("k", time.Now().Add(ttl), 20*time.Millisecond); !errors.Is(err, lib.ErrLockTimeout) {
 		t.Fatalf("b should still be blocked by the cooldown, got %v", err)
 	}
-	h2, err := b.Lock("k", ttl, 5*time.Second)
+	h2, err := b.Lock("k", time.Now().Add(ttl), 5*time.Second)
 	if err != nil {
 		t.Fatalf("b should get the key after the cooldown: %v", err)
 	}
@@ -141,7 +141,7 @@ func TestLockNetCloseReleases(t *testing.T) {
 		t.Fatalf("connect a: %v", err)
 	}
 	ttl := 10 * time.Second
-	if _, err := a.Lock("k", ttl, time.Second); err != nil {
+	if _, err := a.Lock("k", time.Now().Add(ttl), time.Second); err != nil {
 		t.Fatalf("a: %v", err)
 	}
 	if err := a.Close(); err != nil {
@@ -153,7 +153,7 @@ func TestLockNetCloseReleases(t *testing.T) {
 		t.Fatalf("connect b: %v", err)
 	}
 	defer b.Close()
-	if _, err := b.Lock("k", ttl, time.Second); err != nil {
+	if _, err := b.Lock("k", time.Now().Add(ttl), time.Second); err != nil {
 		t.Fatalf("the key should be free after a.Close(): %v", err)
 	}
 }
