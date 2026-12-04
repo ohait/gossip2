@@ -1,7 +1,6 @@
 package gossip_test
 
 import (
-	"errors"
 	"testing"
 	"time"
 
@@ -40,21 +39,24 @@ func TestLockNet(t *testing.T) {
 
 	ttl := 2 * time.Second
 
-	h, err := a.Lock("resource", time.Now().Add(ttl), 5*time.Second)
+	h, err := a.TryLock("resource", time.Now().Add(ttl))
 	if err != nil {
 		t.Fatalf("a: %v", err)
+	}
+	if h == nil {
+		t.Fatal("a got a nil handle")
 	}
 	if h.Key() != "resource" {
 		t.Fatalf("wrong key: %q", h.Key())
 	}
 
-	// b is blocked: the lease is active, so the wait times out
-	start := time.Now()
-	if _, err := b.Lock("resource", time.Now().Add(ttl), 100*time.Millisecond); !errors.Is(err, lib.ErrLockTimeout) {
-		t.Fatalf("b should have timed out, got %v", err)
+	// b sees contention at once: nil handle, nil error, no waiting
+	hb, err := b.TryLock("resource", time.Now().Add(ttl))
+	if err != nil {
+		t.Fatalf("b: %v", err)
 	}
-	if time.Since(start) < 100*time.Millisecond {
-		t.Fatal("b gave up before its timeout")
+	if hb != nil {
+		t.Fatal("b should see the key held")
 	}
 
 	// a keeps the lease alive
@@ -69,9 +71,12 @@ func TestLockNet(t *testing.T) {
 	if err := h.Release(); err != nil {
 		t.Fatalf("release: %v", err)
 	}
-	h2, err := b.Lock("resource", time.Now().Add(ttl), time.Second)
+	h2, err := b.TryLock("resource", time.Now().Add(ttl))
 	if err != nil {
-		t.Fatalf("b should get the key immediately after the release: %v", err)
+		t.Fatalf("b: %v", err)
+	}
+	if h2 == nil {
+		t.Fatal("b should get the key immediately after the release")
 	}
 	if err := h2.Release(); err != nil {
 		t.Fatalf("release h2: %v", err)
@@ -101,9 +106,12 @@ func TestLockNetExpiry(t *testing.T) {
 	defer b.Close()
 
 	ttl := 300 * time.Millisecond
-	h, err := a.Lock("k", time.Now().Add(ttl), time.Second)
+	h, err := a.TryLock("k", time.Now().Add(ttl))
 	if err != nil {
 		t.Fatalf("a: %v", err)
+	}
+	if h == nil {
+		t.Fatal("a got a nil handle")
 	}
 
 	time.Sleep(ttl + 100*time.Millisecond)
@@ -119,12 +127,16 @@ func TestLockNetExpiry(t *testing.T) {
 
 	// cooldown blocks b until deadline+grace (150ms on this test server):
 	// at ttl+100ms the key is expired but still in quarantine
-	if _, err := b.Lock("k", time.Now().Add(ttl), 20*time.Millisecond); !errors.Is(err, lib.ErrLockTimeout) {
-		t.Fatalf("b should still be blocked by the cooldown, got %v", err)
+	if hb, err := b.TryLock("k", time.Now().Add(ttl)); err != nil || hb != nil {
+		t.Fatalf("b should still be blocked by the cooldown: handle=%v err=%v", hb, err)
 	}
-	h2, err := b.Lock("k", time.Now().Add(ttl), 5*time.Second)
+	time.Sleep(100 * time.Millisecond) // let the quarantine lapse
+	h2, err := b.TryLock("k", time.Now().Add(ttl))
 	if err != nil {
-		t.Fatalf("b should get the key after the cooldown: %v", err)
+		t.Fatalf("b: %v", err)
+	}
+	if h2 == nil {
+		t.Fatal("b should get the key after the cooldown")
 	}
 	_ = h2.Release()
 }
@@ -141,8 +153,8 @@ func TestLockNetCloseReleases(t *testing.T) {
 		t.Fatalf("connect a: %v", err)
 	}
 	ttl := 10 * time.Second
-	if _, err := a.Lock("k", time.Now().Add(ttl), time.Second); err != nil {
-		t.Fatalf("a: %v", err)
+	if h, err := a.TryLock("k", time.Now().Add(ttl)); err != nil || h == nil {
+		t.Fatalf("a: handle=%v err=%v", h, err)
 	}
 	if err := a.Close(); err != nil {
 		t.Fatalf("close: %v", err)
@@ -153,8 +165,8 @@ func TestLockNetCloseReleases(t *testing.T) {
 		t.Fatalf("connect b: %v", err)
 	}
 	defer b.Close()
-	if _, err := b.Lock("k", time.Now().Add(ttl), time.Second); err != nil {
-		t.Fatalf("the key should be free after a.Close(): %v", err)
+	if h, err := b.TryLock("k", time.Now().Add(ttl)); err != nil || h == nil {
+		t.Fatalf("the key should be free after a.Close(): handle=%v err=%v", h, err)
 	}
 }
 

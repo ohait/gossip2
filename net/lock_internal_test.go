@@ -1,7 +1,6 @@
 package gossip
 
 import (
-	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -116,8 +115,8 @@ func TestLockSurvivesConnectionLoss(t *testing.T) {
 	ta := a.(*tcpClient)
 
 	ttl := 5 * time.Second
-	if _, err := a.Lock("k", time.Now().Add(ttl), time.Second); err != nil {
-		t.Fatalf("a: %v", err)
+	if h, err := a.TryLock("k", time.Now().Add(ttl)); err != nil || h == nil {
+		t.Fatalf("a: handle=%v err=%v", h, err)
 	}
 
 	// kill the socket without going through Close(), so nothing releases the lease
@@ -131,8 +130,8 @@ func TestLockSurvivesConnectionLoss(t *testing.T) {
 	}
 	defer b.Close()
 
-	if _, err := b.Lock("k", time.Now().Add(ttl), 100*time.Millisecond); !errors.Is(err, lib.ErrLockTimeout) {
-		t.Fatalf("the lease should outlive the connection, got %v", err)
+	if hb, err := b.TryLock("k", time.Now().Add(ttl)); err != nil || hb != nil {
+		t.Fatalf("the lease should outlive the connection: handle=%v err=%v", hb, err)
 	}
 }
 

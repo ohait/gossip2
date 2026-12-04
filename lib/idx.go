@@ -33,6 +33,12 @@ type idx struct {
 	lockMu sync.Mutex
 	locks  map[string]*lockEntry
 
+	// per-key high-water mark of issued versions. It outlives the lock entry
+	// (which is deleted on release) so a new lease always gets a version
+	// strictly greater than any previously issued one for the key: a stale
+	// handle can never collide with — and release — a fresh lease.
+	hiWater map[string]Version
+
 	// quarantine window after a lease expires, independent of the lease length
 	lockGrace time.Duration
 

@@ -124,68 +124,53 @@ func (c *tcpClient) request(cmd byte, id string, v Version, payload []byte) (msg
 	}
 }
 
-// Lock implements [gossip.Client]. It blocks until the key is free, timeout
-// elapses, or the client is closed.
-func (c *tcpClient) Lock(key string, expire time.Time, timeout time.Duration) (*lib.LockHandle, error) {
+// wireLockTimeout is the timeout field sent on the lock wire request. The
+// server validates it but no longer acts on it; the value is kept positive so
+// a new client keeps working against an older server during a rolling deploy.
+const wireLockTimeout = time.Second
+
+// TryLock implements [gossip.Client]. It makes a single acquire attempt: when
+// the key is held it returns a nil handle and a nil error.
+func (c *tcpClient) TryLock(key string, expire time.Time) (*lib.LockHandle, error) {
 	if err := lib.ValidateLockKey(key); err != nil {
 		return nil, err
 	}
 	if err := lib.ValidateExpire(expire, time.Now()); err != nil {
 		return nil, err
 	}
-	if err := lib.ValidateTimeout(timeout); err != nil {
-		return nil, err
-	}
-	payload, err := json.Marshal(lockReq{Expire: expire.UnixNano(), Timeout: int64(timeout)})
+	payload, err := json.Marshal(lockReq{Expire: expire.UnixNano(), Timeout: int64(wireLockTimeout)})
 	if err != nil {
 		return nil, fmt.Errorf("failed to encode lock request: %w", err)
 	}
 
-	end := time.Now().Add(timeout)
-	for {
-		if !time.Now().Before(expire) {
-			return nil, fmt.Errorf("lock expire %s has passed before the key was free", expire.Format(time.RFC3339))
-		}
-		m, err := c.request(lock, key, 0, payload)
-		if err != nil {
-			return nil, err
-		}
-		switch m.cmd {
-		case ack:
-			h := lib.NewLockHandle(key, m.v, expire,
-				func(v Version, exp time.Time) (Version, time.Time, error) {
-					return c.extendLock(key, v, exp)
-				},
-				func(v Version) error {
-					return c.releaseLock(key, v)
-				})
-			c.mu.Lock()
-			c.holds[key] = h
-			c.mu.Unlock()
-			return h, nil
+	m, err := c.request(lock, key, 0, payload)
+	if err != nil {
+		return nil, err
+	}
+	switch m.cmd {
+	case ack:
+		h := lib.NewLockHandle(key, m.v, expire,
+			func(v Version, exp time.Time) (Version, time.Time, error) {
+				return c.extendLock(key, v, exp)
+			},
+			func(v Version) error {
+				return c.releaseLock(key, v)
+			})
+		c.mu.Lock()
+		c.holds[key] = h
+		c.mu.Unlock()
+		return h, nil
 
-		case nack:
-			if m.v == 0 {
-				// hard failure: bad arguments, connection closed, server error
-				return nil, fmt.Errorf("lock %q: %s", key, m.message)
-			}
-			// the key is held; m.v is the instant it becomes free
-			if !time.Now().Before(end) {
-				return nil, lib.ErrLockTimeout
-			}
-			wait := min(time.Unix(0, int64(m.v)).Sub(time.Now()), end.Sub(time.Now()))
-			if wait < lib.MinLockSleep {
-				wait = lib.MinLockSleep
-			}
-			select {
-			case <-time.After(wait):
-			case <-c.closing:
-				return nil, errors.New("client closed")
-			}
-
-		default:
-			return nil, fmt.Errorf("unexpected lock response: %v", m.cmd)
+	case nack:
+		if m.v == 0 {
+			// hard failure: bad arguments, connection closed, server error
+			return nil, fmt.Errorf("lock %q: %s", key, m.message)
 		}
+		// the key is held; m.v is the instant it becomes free
+		return nil, nil
+
+	default:
+		return nil, fmt.Errorf("unexpected lock response: %v", m.cmd)
 	}
 }
 

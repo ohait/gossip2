@@ -11,7 +11,7 @@ type Client interface {
     Signal(topic string, id string, data []byte) error
     Publish(topic string, id string, old Version, data []byte) (Version, error)
     Subscribe(topic string, h Handler) (func(), error)
-    Lock(key string, expire time.Time, timeout time.Duration) (LockHandle, error)
+    TryLock(key string, expire time.Time) (*LockHandle, error)
     Close() error
 }
 
@@ -38,12 +38,15 @@ Closes the client and releases its network connection or open log files. Call it
 
 ### Locks
 
-`Lock(key, expire, timeout)` is a short-lived, in-memory lease on a key. `expire` is an absolute deadline: the lease ends at that instant. It blocks until the key is free, `timeout` elapses (then `ErrLockTimeout`), `expire` passes, or the client is closed. Locks are not persisted: a server restart wipes them.
+`TryLock(key, expire)` is a short-lived, in-memory lease on a key. `expire` is an absolute deadline: the lease ends at that instant. It never waits: when the key is held it returns a nil handle and a nil error, so contention is an expected outcome rather than a failure. Errors are reserved for real problems (bad arguments, a closed client). Locks are not persisted: a server restart wipes them.
 
 ```go
-handle, err := cli.Lock("shipment-42", time.Now().Add(30*time.Second), 5*time.Minute)
+handle, err := cli.TryLock("shipment-42", time.Now().Add(30*time.Second))
 if err != nil {
-    return err // ErrLockTimeout, or a plain error
+    return err // real failure, not contention
+}
+if handle == nil {
+    return nil // another holder owns the key
 }
 defer handle.Release()
 
@@ -65,16 +68,9 @@ A lease is held until `expire` and then enters a fixed cooldown (independent of 
 
 `Extends` never shortens a lease: the server takes `max(current deadline, expire)`. Because `expire` is absolute and interpreted on the server's clock, a client whose clock runs fast can stretch a lease (bounded by `MaxLockTTL`) and a slow one gets a shorter lease.
 
-Treat `expire` as failure protection, not as an estimate of the work: set it conservatively, and let long-running work call `Extends` to stay alive. The cost of a generous `expire` lands after a crash — the key stays quarantined until `expire + grace` — and a blocking `Lock` whose `expire` passes while waiting fails fast rather than spinning.
+Treat `expire` as failure protection, not as an estimate of the work: set it conservatively, and let long-running work call `Extends` to stay alive. The cost of a generous `expire` lands after a crash — the key stays quarantined until `expire + grace`.
 
-A client blocks like any other contender on a key it already holds; reentrancy is not part of the API.
-
-```go
-handle, err := cli.Lock("doc-1", 10*time.Second, time.Minute)
-if errors.Is(err, lib.ErrLockTimeout) {
-    // the key was not free within the timeout
-}
-```
+A client sees its own held key as contended: reentrancy is not part of the API, and a second `TryLock` on a key the same client holds returns a nil handle.
 
 ### Version Type
 

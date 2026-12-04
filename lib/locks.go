@@ -22,19 +22,16 @@ import (
 // Ownership is proven by the CAS version of the lease, which the handle keeps
 // internally. It is deliberately not exposed: a live handle is by construction
 // the only one holding that version.
-
-// ErrLockTimeout is the only typed lock error. Everything else (the lease died,
-// the key is held by someone else, the server restarted, the client is closed,
-// bad arguments) is a plain error: the caller's move is the same in every case.
-var ErrLockTimeout = errors.New("lock timeout")
+//
+// Contention is not an error: TryLock returns a nil handle and a nil error
+// when the key is held. Errors are reserved for real failures.
 
 const (
 	MinLockTTL    = time.Second
-	MaxLockTTL    = time.Hour
+	MaxLockTTL    = 18 * time.Hour
 	MaxLockWait   = time.Hour
 	MaxLockKeyLen = 256 // the wire format caps ids at 256 bytes
 	MaxLockMsg    = 1 << 10
-	MinLockSleep  = 20 * time.Millisecond
 	DefaultGrace  = 30 * time.Second // quarantine after expiry, independent of lease length
 )
 
@@ -118,9 +115,9 @@ func ValidateTimeout(timeout time.Duration) error {
 	return nil
 }
 
-// TryLock is the primitive behind the wait loop. On success it returns the lease
+// Acquire is the raw acquire primitive. On success it returns the lease
 // version and the deadline; on failure it returns the instant the key becomes free.
-func (i *idx) TryLock(key string, expire time.Time) (Version, time.Time, bool) {
+func (i *idx) Acquire(key string, expire time.Time) (Version, time.Time, bool) {
 	i.lockMu.Lock()
 	defer i.lockMu.Unlock()
 
@@ -139,7 +136,8 @@ func (i *idx) TryLock(key string, expire time.Time) (Version, time.Time, bool) {
 		e = &lockEntry{key: key}
 		i.locks[key] = e
 	}
-	e.version = max(Version(now.UnixNano()), e.version+1)
+	e.version = max(Version(now.UnixNano()), i.hiWater[key]+1)
+	i.hiWater[key] = e.version
 	e.deadline = expire
 	return e.version, e.deadline, true
 }
@@ -163,6 +161,7 @@ func (i *idx) ExtendLock(key string, version Version, expire time.Time) (Version
 		return 0, e.deadline, fmt.Errorf("lock %q expired at %s", key, e.deadline.Format(time.RFC3339))
 	}
 	e.version = max(Version(now.UnixNano()), e.version+1)
+	i.hiWater[key] = e.version
 	if e.deadline.After(expire) {
 		expire = e.deadline
 	}
@@ -201,56 +200,44 @@ func (i *idx) SweepLocks() int {
 	for key, e := range i.locks {
 		if !now.Before(e.deadline.Add(i.lockGrace)) {
 			delete(i.locks, key)
+			// the quarantine is over: a stale handle from before this point
+			// can no longer collide with a future version of the key
+			delete(i.hiWater, key)
 			n++
 		}
 	}
 	return n
 }
 
-// Lock acquires a lease on key until expire. It blocks until the key is free,
-// timeout elapses, or the client is closed.
-func (i *idx) Lock(key string, expire time.Time, timeout time.Duration) (*LockHandle, error) {
+// TryLock acquires a lease on key until expire without waiting. When the key
+// is held it returns a nil handle and a nil error: contention is an expected
+// outcome, not a failure. Errors are reserved for real problems (bad
+// arguments, a closed client).
+func (i *idx) TryLock(key string, expire time.Time) (*LockHandle, error) {
 	if err := ValidateLockKey(key); err != nil {
 		return nil, err
 	}
 	if err := ValidateExpire(expire, i.now()); err != nil {
 		return nil, err
 	}
-	if err := ValidateTimeout(timeout); err != nil {
-		return nil, err
+	select {
+	case <-i.closed:
+		return nil, errors.New("client closed")
+	default:
 	}
-
-	end := i.now().Add(timeout)
-	for {
-		if !i.now().Before(expire) {
-			return nil, fmt.Errorf("lock expire %s has passed before the key was free", expire.Format(time.RFC3339))
-		}
-		v, wake, ok := i.TryLock(key, expire)
-		if ok {
-			// wake is the deadline when the acquire succeeded
-			h := NewLockHandle(key, v, wake,
-				func(ver Version, exp time.Time) (Version, time.Time, error) {
-					return i.ExtendLock(key, ver, exp)
-				},
-				func(ver Version) error {
-					return i.ReleaseLock(key, ver)
-				})
-			i.lockMu.Lock()
-			i.holds[key] = h
-			i.lockMu.Unlock()
-			return h, nil
-		}
-		if !i.now().Before(end) {
-			return nil, ErrLockTimeout
-		}
-		wait := min(wake.Sub(i.now()), end.Sub(i.now()))
-		if wait < MinLockSleep {
-			wait = MinLockSleep
-		}
-		select {
-		case <-time.After(wait):
-		case <-i.closed:
-			return nil, errors.New("client closed")
-		}
+	v, deadline, ok := i.Acquire(key, expire)
+	if !ok {
+		return nil, nil
 	}
+	h := NewLockHandle(key, v, deadline,
+		func(ver Version, exp time.Time) (Version, time.Time, error) {
+			return i.ExtendLock(key, ver, exp)
+		},
+		func(ver Version) error {
+			return i.ReleaseLock(key, ver)
+		})
+	i.lockMu.Lock()
+	i.holds[key] = h
+	i.lockMu.Unlock()
+	return h, nil
 }

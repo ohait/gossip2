@@ -26,7 +26,7 @@ const (
 // the schema selector: a breaking change gets a new command byte.
 type lockReq struct {
 	Expire  int64 `json:"expire"`  // absolute deadline, Unix nanoseconds
-	Timeout int64 `json:"timeout"` // nanoseconds, only used by L
+	Timeout int64 `json:"timeout"` // nanoseconds; legacy field, validated but not acted on
 }
 
 func decodeLockReq(data []byte) (lockReq, error) {

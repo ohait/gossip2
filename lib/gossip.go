@@ -13,7 +13,9 @@ type Client interface {
 	Signal(topic string, id string, data []byte) error
 	Publish(topic string, id string, old Version, data []byte) (Version, error)
 	Subscribe(topic string, h Handler) (func(), error)
-	Lock(key string, expire time.Time, timeout time.Duration) (*LockHandle, error)
+	// TryLock acquires a lease on key until expire without waiting. When the
+	// key is held it returns a nil handle and a nil error.
+	TryLock(key string, expire time.Time) (*LockHandle, error)
 	Close() error
 }
 
@@ -109,6 +111,7 @@ func (c Config) New() (Client, error) {
 		closed:    make(chan struct{}),
 		logFolder: c.Folder,
 		locks:     map[string]*lockEntry{},
+		hiWater:   map[string]Version{},
 		holds:     map[string]*LockHandle{},
 		lockGrace: c.LockGrace,
 		now:       time.Now,

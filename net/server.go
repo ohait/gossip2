@@ -212,7 +212,7 @@ func (conn *conn) handleOne(req, res *msg) (err error) {
 		if err := lib.ValidateTimeout(timeout); err != nil {
 			return err
 		}
-		v, wake, ok := conn.cli.TryLock(req.id, expire)
+		v, wake, ok := conn.cli.Acquire(req.id, expire)
 		if !ok {
 			// not an error the client should give up on: v carries the instant
 			// the key becomes free, and the client retries at that moment.
@@ -257,7 +257,7 @@ type rawClient interface {
 	PublishRaw(topic string, id string, v Version, data []byte) (Version, error)
 	SignalRaw(topic string, id string, data []byte) error
 	SubscribeRaw(topic string, h lib.Handler) (func(), error)
-	TryLock(key string, expire time.Time) (Version, time.Time, bool)
+	Acquire(key string, expire time.Time) (Version, time.Time, bool)
 	ExtendLock(key string, v Version, expire time.Time) (Version, time.Time, error)
 	ReleaseLock(key string, v Version) error
 }
