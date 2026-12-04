@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ohait/forego/utils/prom"
 	"github.com/ohait/gossip2/enc"
 	lib "github.com/ohait/gossip2/lib"
 	gossip "github.com/ohait/gossip2/net"
@@ -19,6 +21,7 @@ import (
 
 func main() {
 	listenAddr := flag.String("l", "", "listen address (host:port, :port, or host)")
+	metricsAddr := flag.String("metrics", "", "HTTP address for /metrics and /healthz (e.g. :8080); empty disables it")
 	lockGrace := flag.Duration("lock-grace", lib.DefaultGrace, "quarantine window after a lock lease expires")
 	flag.Parse()
 
@@ -26,7 +29,7 @@ func main() {
 
 	// folder is required
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "usage: gossip2 [-l addr] folder")
+		fmt.Fprintln(os.Stderr, "usage: gossip2 [-l addr] [-metrics addr] folder")
 		os.Exit(1)
 	}
 	folder := args[0]
@@ -69,6 +72,16 @@ func main() {
 		Client: client,
 	}
 
+	// Start the HTTP metrics/health server when requested
+	if *metricsAddr != "" {
+		go func() {
+			if err := startHTTP(*metricsAddr); err != nil {
+				enc.LOG("http server error: %v", err)
+				os.Exit(1)
+			}
+		}()
+	}
+
 	enc.LOG("starting server on %s", listenAddrParsed)
 	if err := server.Listen(listenAddrParsed); err != nil {
 		log.Fatalf("server error: %v", err)
@@ -82,4 +95,30 @@ func main() {
 	enc.LOG("shutting down...")
 	server.Shutdown()
 	time.Sleep(500 * time.Millisecond) // give some time, but we need graceful shutdown later
+}
+
+// startHTTP serves /metrics (prometheus text format), /healthz and /ready.
+// It blocks until the process exits; errors are fatal because a metrics
+// endpoint that silently died is worse than one that never started.
+func startHTTP(addr string) error {
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", prom.Handler())
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	enc.LOG("http server listening on %s", addr)
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		return fmt.Errorf("http server: %w", err)
+	}
+	return nil
 }
