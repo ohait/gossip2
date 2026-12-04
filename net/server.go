@@ -87,8 +87,9 @@ func (s *Server) Listen(addr string) error {
 			}
 			enc.LOG("accepted connection from %s", conn.RemoteAddr())
 			go func() {
-				openConns.Counter(addr).Inc(1)
-				defer openConns.Counter(addr).Dec(1)
+				c := openConns.Counter(addr)
+				c.Inc(1)
+				defer c.Dec(1)
 				defer connDur.ObserveSince(time.Now(), addr)
 				err := s.handle(conn)
 				if err != nil {
@@ -239,7 +240,7 @@ func (conn *conn) handleOne(req, res *msg) (err error) {
 					cmd: event, topic: topic,
 					id: id, v: v,
 					message: message,
-				}: 
+				}:
 				}
 				return nil
 			})

@@ -155,9 +155,10 @@ func (i *idx) Acquire(key string, expire time.Time) (Version, time.Time, bool) {
 		if now.Before(freeAt) {
 			return 0, freeAt, false
 		}
-		// the previous lease expired and was overwritten before the sweep
-		// got to it: report its hold duration here so it is not lost
-		lockReleaseDur.Observe(e.deadline.Sub(e.acquiredAt).Seconds(), "grace")
+		// the previous lease expired and is being overwritten: its hold
+		// duration is reported by SweepLocks, not here — observing it in
+		// both places would double-count leases that die and get overwritten
+		// within one sweep tick.
 	}
 	if e == nil {
 		e = &lockEntry{key: key}
