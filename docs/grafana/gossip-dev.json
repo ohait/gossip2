@@ -1,0 +1,177 @@
+{
+  "uid": "gossip2-dev",
+  "title": "Gossip dev",
+  "tags": ["gossip", "gossip2"],
+  "timezone": "browser",
+  "schemaVersion": 40,
+  "refresh": "30s",
+  "time": { "from": "now-1h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "topic",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "fefimhiiem03kd" },
+        "query": "label_values(gossip2_publish_duration_seconds_count, topic)",
+        "refresh": 1,
+        "includeAll": true,
+        "multi": true,
+        "current": { "text": "All", "value": "$__all" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "type": "timeseries",
+      "title": "Publish rate (by state)",
+      "description": "rate of gossip2_publish_duration_seconds_count. state=ok is success, fail is a CAS race (contention), error is an infra failure.",
+      "datasource": { "type": "prometheus", "uid": "fefimhiiem03kd" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "fieldConfig": {
+        "defaults": { "unit": "ops", "custom": { "drawStyle": "line", "fillOpacity": 10, "lineWidth": 1 } },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (state) (rate(gossip2_publish_duration_seconds_count{topic=~\"$topic\"}[5m]))",
+          "legendFormat": "{{state}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Publish duration p99/p50 (ok only)",
+      "description": "Latency of successful publishes, including the synchronous subscriber fanout. A slow consumer handler shows up here.",
+      "datasource": { "type": "prometheus", "uid": "fefimhiiem03kd" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "fieldConfig": {
+        "defaults": { "unit": "s", "custom": { "drawStyle": "line", "fillOpacity": 10, "lineWidth": 1 } },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(gossip2_publish_duration_seconds_bucket{topic=~\"$topic\",state=\"ok\"}[5m])))",
+          "legendFormat": "p99"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(gossip2_publish_duration_seconds_bucket{topic=~\"$topic\",state=\"ok\"}[5m])))",
+          "legendFormat": "p50"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Signal rate",
+      "description": "rate of gossip2_signal_count (transient messages, not logged).",
+      "datasource": { "type": "prometheus", "uid": "fefimhiiem03kd" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "fieldConfig": {
+        "defaults": { "unit": "ops", "custom": { "drawStyle": "line", "fillOpacity": 10, "lineWidth": 1 } },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (topic) (rate(gossip2_signal_count{topic=~\"$topic\"}[5m]))",
+          "legendFormat": "{{topic}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Subscribe/replay duration",
+      "description": "Subscribe replay is the only O(n) op on the request path and runs on every reconnect. A rising tail means topics are growing.",
+      "datasource": { "type": "prometheus", "uid": "fefimhiiem03kd" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "fieldConfig": {
+        "defaults": { "unit": "s", "custom": { "drawStyle": "line", "fillOpacity": 10, "lineWidth": 1 } },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.99, sum by (le, topic) (rate(gossip2_subscribe_duration_seconds_bucket{topic=~\"$topic\"}[5m])))",
+          "legendFormat": "p99 {{topic}}"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Open connections",
+      "datasource": { "type": "prometheus", "uid": "fefimhiiem03kd" },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 16 },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "sum(gossip2_open_conns)", "legendFormat": "conns" }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Locks expired (no release)",
+      "description": "Leases that expired without an explicit release: crashed clients or bad TTLs.",
+      "datasource": { "type": "prometheus", "uid": "fefimhiiem03kd" },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 16 },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "sum(gossip2_locks_expired_count)", "legendFormat": "expired" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Lock release duration (released vs grace)",
+      "description": "How long leases were held. state=released is an explicit release; grace means it expired and was quarantined.",
+      "datasource": { "type": "prometheus", "uid": "fefimhiiem03kd" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "fieldConfig": {
+        "defaults": { "unit": "s", "custom": { "drawStyle": "line", "fillOpacity": 10, "lineWidth": 1 } },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.50, sum by (le, state) (rate(gossip2_lock_release_duration_seconds_bucket[5m])))",
+          "legendFormat": "p50 {{state}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Compaction duration",
+      "description": "Most compaction ticks are no-ops; the slow tail is the signal (disk pressure or log bloat).",
+      "datasource": { "type": "prometheus", "uid": "fefimhiiem03kd" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
+      "fieldConfig": {
+        "defaults": { "unit": "s", "custom": { "drawStyle": "line", "fillOpacity": 10, "lineWidth": 1 } },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(gossip2_compact_duration_seconds_bucket[5m])))",
+          "legendFormat": "p99"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Connection duration",
+      "description": "How long client connections stay open.",
+      "datasource": { "type": "prometheus", "uid": "fefimhiiem03kd" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
+      "fieldConfig": {
+        "defaults": { "unit": "s", "custom": { "drawStyle": "line", "fillOpacity": 10, "lineWidth": 1 } },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(gossip2_conn_duration_seconds_bucket[5m])))",
+          "legendFormat": "p50"
+        }
+      ]
+    }
+  ]
+}
