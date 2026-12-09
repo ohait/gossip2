@@ -215,7 +215,11 @@ func (c *tcpClient) Signal(topic string, id string, message []byte) error {
 	}.write(&c.buf)
 }
 
-// Subscribe registers a handler for the given topic and returns an unsub function.
+// Subscribe registers a handler for the given topic and returns an unsub
+// function. It blocks until the server finishes replaying all stored records
+// for the topic and sends the final ACK (the call waits on m := <-res);
+// while waiting, old messages are received and delivered to the handler.
+//
 // NOTE: message might be out of order
 func (c *tcpClient) Subscribe(topic string, handler lib.Handler) (unsub func(), err error) {
 	sid := rand.Uint64()

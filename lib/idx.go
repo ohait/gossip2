@@ -180,7 +180,10 @@ func (i *idx) SignalRaw(topic, id string, data []byte) error {
 	return nil
 }
 
-// Subscribe adds a handler for the given topic, returning a cleanup function and any error.
+// Subscribe adds a handler for the given topic, returning a cleanup function
+// and any error. It replays all existing records for the topic inline before
+// returning (see SubscribeRaw); if the replay fails, the subscription is not
+// established and the error is returned.
 // NOTE: messages might be delivered out of order
 // the client should ignore messages with older versions
 func (i *idx) Subscribe(topic string, h Handler) (func(), error) {
@@ -193,6 +196,12 @@ func (i *idx) Subscribe(topic string, h Handler) (func(), error) {
 	})
 }
 
+// SubscribeRaw is Subscribe without compression: it registers h for the raw
+// stored records. The replay (t.records.Range over the log files) runs inline
+// before the call returns, so h sees every existing record first, then live
+// messages; an error while reading or delivering a record fails the whole
+// subscribe and removes the handler. Replay iterates a sync.Map, so record
+// delivery order across ids is not guaranteed.
 func (i *idx) SubscribeRaw(topic string, h Handler) (func(), error) {
 	t, _ := i.topics.LoadOrStore(topic, &topicIdx{name: topic})
 	id := rand.Uint64()
