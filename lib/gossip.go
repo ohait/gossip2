@@ -18,6 +18,17 @@ var startupDur = prom.Register("gossip2_startup_duration_seconds", &prom.Histogr
 type Client interface {
 	Signal(topic string, id string, data []byte) error
 	Publish(topic string, id string, old Version, data []byte) (Version, error)
+	// Subscribe registers h for the topic and returns an unsubscribe
+	// function. It replays all existing records for the topic synchronously:
+	// the handler receives every stored record first, then live messages.
+	// The call returns only once the replay is complete (and ACKed by the
+	// server for TCP clients). There is no timeout or context: a large or
+	// slow topic blocks the caller indefinitely.
+	//
+	// Replay order across ids is arbitrary (Go map iteration in
+	// idx.SubscribeRaw), so handlers must apply their own version checks.
+	// The TCP client drops stale versions itself via sub.accept (see the
+	// "message might be out of order" note in net/client.go).
 	Subscribe(topic string, h Handler) (func(), error)
 	// TryLock acquires a lease on key until expire without waiting. When the
 	// key is held it returns a nil handle and a nil error.

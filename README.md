@@ -32,6 +32,8 @@ Use `old = 0` to skip the CAS check and always publish.
 
 Subscribes to messages on a topic. The handler is called for each message published to the topic. Returns an unsubscribe function that should be called to stop receiving messages.
 
+On subscribe, the server replays all stored records for the topic to the handler before delivering new ones; `Subscribe` returns after the replay completes. Replay may arrive out of order per id, so consumers should track versions and ignore stale updates.
+
 #### `Close()`
 
 Closes the client and releases its network connection or open log files. Call it when the client is no longer needed. Closing a client also releases the locks it still holds.
